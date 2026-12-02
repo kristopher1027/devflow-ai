@@ -2,17 +2,17 @@
 
 ![CI](https://github.com/kristopher1027/devflow-ai/actions/workflows/ci.yml/badge.svg)
 
-**Connect a GitHub repository and ask questions about its code.** DevFlow imports your repositories through a GitHub App, stores a snapshot of their files, finds the code relevant to a question, and has an AI model answer with links to the exact lines it used.
+**Connect a GitHub repository and ask questions about its code.** DevFlow imports repositories through a GitHub App, stores a snapshot of their files, retrieves relevant source and documentation, and uses an AI model to answer with references to the files and lines used.
 
-> Status: early stage, in active development. The backend, web app and AI answers work end to end locally. Deployment is the next milestone.
+> **Status: Active development.** The Go API has been deployed to Render and its health endpoint has returned an OK response. The project is still being developed; do not assume that every integration is configured or that the complete application is a production-ready public service.
 
 ## What it does
 
-1. **Create a workspace and a project**, then connect your GitHub account by installing a GitHub App with read-only access to repository contents.
-2. **Import** the repositories the app can see.
-3. **Sync** a repository: DevFlow records a snapshot of the default branch at its latest commit, downloads its source and documentation files, and splits them into searchable chunks.
-4. **Ask** a question in plain English. DevFlow searches the chunks, builds a bounded context from the best matches, and asks the AI model to answer using only that code. The answer comes with clickable sources pinned to the synced commit.
-5. **Explain** a repository in one click: what it does, its tech stack, structure and how to run it.
+1. **Create a workspace and project**, then connect GitHub by installing a GitHub App with read-only repository-content access.
+2. **Import** repositories accessible to that installation.
+3. **Sync** a repository: DevFlow records a snapshot of the default branch at its latest commit, downloads source and documentation files, and splits them into searchable chunks.
+4. **Ask** a question in plain English. DevFlow retrieves relevant chunks, builds bounded context, and asks the configured AI provider to answer using the repository context. Answers include source references pinned to the synced commit.
+5. **Explain** a repository with an overview of its purpose, technology stack, structure, and setup.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ flowchart LR
     API -->|"question + retrieved code"| AI["Gemini or Claude"]
 ```
 
-The API is layered: HTTP handlers call services, services hold the rules, and repositories talk to PostgreSQL. Each layer depends on interfaces, so every piece is tested on its own with fakes.
+The API is layered: HTTP handlers call services, services hold application rules, and repositories communicate with PostgreSQL. Interfaces keep the layers independently testable.
 
 ```text
 apps/
@@ -35,51 +35,75 @@ apps/
       http/                handlers, middleware, routing
       service/             business rules, workers, retrieval, AI orchestration
       repository/          PostgreSQL access
-      integration/         github, anthropic, gemini, aiprovider
+      integration/         GitHub, Anthropic, Gemini, AI provider
   web/                     React + TypeScript + Vite front end
-docs/                      archived plan and change log
+docs/                      plans and change history
 docker-compose.yml         local PostgreSQL
+docker-compose.staging.yml containerized staging stack
 ```
 
 ### How a question gets answered
 
-`Import` finds repositories, then `Sync` creates a snapshot and a background worker ingests the files and chunks them. At question time the keywords are extracted, the chunks matching the most keywords rank first, the retrieval builder fits them into a size budget, and the packager turns them into a prompt that labels the code as untrusted data. The model's answer is returned with the source files and line ranges.
+Import discovers repositories, then Sync creates a snapshot and a background worker ingests files and chunks. At question time, retrieval ranks relevant chunks, the context builder enforces a size budget, and the prompt packager labels repository content as untrusted input. The model's answer is returned with source files and line ranges.
 
 ## Engineering highlights
 
-- **Durable background jobs.** Imports and syncs run on a worker queue with retries and status polling. Jobs interrupted by a restart are marked failed on start-up instead of hanging forever.
-- **Security by default.** Session cookies are HttpOnly and only a hash of the session token is stored. Workspace roles are checked in the service layer. Secrets come from the environment and are never logged. Provider errors report only a status code.
-- **Prompt-injection awareness.** Repository files are treated as untrusted input: the model is told never to follow instructions found inside them, and file content cannot close the prompt's wrapper tags.
-- **Provider-agnostic AI.** Answers go through a small interface with Gemini (free tier) and Claude implementations, chosen by environment variable.
-- **Tested.** Over 400 tests cover the API, including PostgreSQL integration tests, plus unit tests for the web client. CI builds the API, applies the migrations and runs the Go tests on every push.
+- **Background jobs:** imports and syncs use worker queues, retries, and job status tracking.
+- **Security:** session cookies are HttpOnly; only a hash of the session token is stored; workspace roles are checked in the service layer; secrets are read from environment configuration.
+- **Prompt-injection awareness:** repository files are treated as untrusted input and are not allowed to override system instructions.
+- **Provider-agnostic AI:** a provider interface supports Gemini and Claude implementations.
+- **Automated tests:** the repository includes API tests, PostgreSQL-backed integration tests, web-client tests, and a GitHub Actions CI workflow.
 
-## Run it locally
+## Deployment status
 
-You need Docker, Go (see `apps/api/go.mod`), Node 22 and the [`migrate`](https://github.com/golang-migrate/migrate) CLI.
+The Go API has been deployed to Render and its `/health` endpoint has returned:
 
-**1. Database**
+```json
+{
+  "service": "devflow-api",
+  "status": "ok"
+}
+```
+
+This confirms API process health at the time of the check; it does not by itself verify GitHub App installation, repository import/sync, AI-provider configuration, frontend availability, or end-to-end production readiness.
+
+A reproducible containerized staging stack is documented in [STAGING.md](STAGING.md). It includes the web app, API, PostgreSQL, and migrations. The staging guide requires deployment secrets to be configured outside version control and HTTPS ingress before remote users sign in.
+
+## Run locally
+
+Requirements:
+
+- Docker and Docker Compose
+- Go version specified in `apps/api/go.mod`
+- Node.js 22
+- The `migrate` CLI
+
+### 1. Start PostgreSQL
 
 ```bash
 docker compose up -d
+```
+
+### 2. Apply database migrations
+
+```bash
 migrate -path apps/api/internal/database/migrations \
   -database 'postgres://devflow:devflowpassword@localhost:5432/devflow?sslmode=disable' up
 ```
 
-**2. A GitHub App** (one time)
+### 3. Configure and start the API
 
-Create a GitHub App at https://github.com/settings/apps/new with **Contents: Read-only**, no webhook, installable on your account only. Generate a private key, install the app on a repository, and note the App ID and the installation ID (the number in `github.com/settings/installations/<number>`).
-
-**3. Configure and start the API**
+Configure the following environment variables as needed:
 
 | Variable | Purpose |
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL connection string |
-| `GITHUB_APP_ID` | your GitHub App's ID |
-| `GITHUB_APP_PRIVATE_KEY` | the App's private key (the PEM text) |
-| `GEMINI_API_KEY` or `ANTHROPIC_API_KEY` | enables AI answers (optional) |
-| `AI_PROVIDER` | `gemini` or `anthropic`, to force one (optional) |
-| `GEMINI_MODEL` / `ANTHROPIC_MODEL` | override the default model (optional) |
-| `PORT`, `DEVFLOW_COOKIE_SECURE` | listen port (default 8080) and the cookie Secure flag |
+| `GITHUB_APP_ID` | GitHub App ID |
+| `GITHUB_APP_PRIVATE_KEY` | GitHub App private key |
+| `GEMINI_API_KEY` or `ANTHROPIC_API_KEY` | Enables AI answers (optional) |
+| `AI_PROVIDER` | `gemini` or `anthropic` (optional) |
+| `GEMINI_MODEL` / `ANTHROPIC_MODEL` | Optional model overrides |
+| `PORT`, `DEVFLOW_COOKIE_SECURE` | Listen port and cookie Secure flag |
 
 ```bash
 cd apps/api
@@ -87,9 +111,11 @@ export DATABASE_URL='postgres://devflow:devflowpassword@localhost:5432/devflow?s
 go run ./cmd/server
 ```
 
-Without an AI key the server still starts, and the Ask and Explain buttons say AI is not configured.
+Without an AI key, the API can start but AI actions remain unavailable. GitHub repository imports also require valid GitHub App configuration.
 
-**4. Start the web app**
+### 4. Start the web app
+
+In another terminal:
 
 ```bash
 cd apps/web
@@ -97,47 +123,52 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173, create an account, create a workspace, connect GitHub with your installation ID, then create a project and press **Import from GitHub**. The browser only talks to `/api/...` on its own address, and Vite forwards that to the Go API, so there is no CORS setup.
-
-**5. Optional: check the whole flow from the command line**
-
-```bash
-INSTALLATION_ID=<number> ACCOUNT_LOGIN=<github-username> bash devflow-live-test.sh
-```
+Open [http://localhost:5173](http://localhost:5173). Create an account and workspace, connect a GitHub App installation, create a project, and import repositories.
 
 ## API overview
 
-All routes except register and login need the session cookie.
+Authenticated routes require the session cookie unless stated otherwise.
 
 | Method and path | Purpose |
 | --- | --- |
-| `POST /auth/register`, `/auth/login`, `/auth/logout` | accounts and sessions |
-| `GET`, `POST /workspaces` | list and create workspaces |
-| `GET`, `POST /workspaces/{id}/projects` | projects in a workspace |
-| `GET`, `POST`, `PATCH /workspaces/{id}/github` | the workspace's GitHub connection |
-| `POST /projects/{id}/repositories/import` | import repositories (background job) |
-| `GET /projects/{id}/repositories` | list repositories |
-| `POST /repositories/{id}/sync` | sync a repository (background job) |
-| `GET /github/repository-import-jobs/{id}`, `/repositories/sync-jobs/{id}` | job status |
-| `POST /repositories/{id}/ask` | answer a question, with sources |
-| `POST /repositories/{id}/explain` | explain the repository |
+| `POST /auth/register`, `/auth/login`, `/auth/logout` | Account and session management |
+| `GET`, `POST /workspaces` | List and create workspaces |
+| `GET`, `POST /workspaces/{id}/projects` | Manage workspace projects |
+| `GET`, `POST`, `PATCH /workspaces/{id}/github` | Manage workspace GitHub connection |
+| `POST /projects/{id}/repositories/import` | Queue repository import |
+| `GET /projects/{id}/repositories` | List project repositories |
+| `POST /repositories/{id}/sync` | Queue repository sync |
+| `GET /github/repository-import-jobs/{id}`, `/repositories/sync-jobs/{id}` | Check job status |
+| `POST /repositories/{id}/ask` | Ask a question with source references |
+| `POST /repositories/{id}/explain` | Generate a repository explanation |
 
 ## Tests
 
+Run the backend tests with a migrated PostgreSQL database configured:
+
 ```bash
-cd apps/api && go test ./...      # repository tests need DATABASE_URL and a migrated database
-cd apps/web && npm test           # API client, routing and error-message tests
+cd apps/api
+DATABASE_URL='postgres://devflow:devflowpassword@localhost:5432/devflow?sslmode=disable' go test ./...
 ```
+
+Run the web tests:
+
+```bash
+cd apps/web
+npm test
+```
+
+The CI workflow is available under [GitHub Actions](https://github.com/kristopher1027/devflow-ai/actions).
 
 ## Roadmap
 
-- Deploy a public demo (API, database and web app).
-- Semantic search with embeddings (pgvector) in addition to keyword matching.
-- Replace or remove a workspace's GitHub connection from the UI.
-- Webhooks to re-sync automatically on push.
-- Pull request and issue context, and richer repository analysis.
+- Complete and verify the hosted end-to-end flow, including GitHub installation, repository import/sync, AI answers, and frontend access.
+- Add semantic search with embeddings (pgvector) alongside keyword retrieval.
+- Improve GitHub connection management and automatic re-sync through webhooks.
+- Expand repository analysis with pull-request and issue context.
+- Strengthen job recovery, durable queue processing, and operational observability.
 
-The original, much larger plan is kept in [docs/ROADMAP_AND_LOG.md](docs/ROADMAP_AND_LOG.md).
+See [PROJECT_PROGRESS.md](PROJECT_PROGRESS.md) for the detailed development record and [STAGING.md](STAGING.md) for the containerized staging procedure.
 
 ## License
 
@@ -145,4 +176,9 @@ MIT. See [LICENSE](LICENSE).
 
 ## Author
 
-**Christopher Okoh**: [github.com/kristopher1027](https://github.com/kristopher1027)
+**Christopher Okoh**
+
+- [GitHub](https://github.com/kristopher1027)
+- [LinkedIn](https://www.linkedin.com/in/christopher-okoh-391933430/)
+- [Portfolio](https://christopher-okoh.vercel.app/)
+- [Email](mailto:xtopher1027@gmail.com)
